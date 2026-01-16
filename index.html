@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mass Email Batch Link Builder</title>
+  <style>
+    body { font-family: system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; max-width: 1040px; margin: 24px auto; padding: 0 16px; }
+    textarea, input { width: 100%; box-sizing: border-box; padding: 10px; margin: 8px 0 16px; }
+    textarea { min-height: 130px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .row > div { min-width: 0; }
+    button { padding: 10px 14px; cursor: pointer; }
+    .links a { display: block; padding: 10px; border: 1px solid #ddd; border-radius: 10px; margin: 10px 0; text-decoration: none; }
+    .muted { color: #666; font-size: 14px; }
+    .warn { background: #fff3cd; border: 1px solid #ffeeba; padding: 10px; border-radius: 10px; margin: 12px 0; }
+    .ok { background: #e8f5e9; border: 1px solid #c8e6c9; padding: 10px; border-radius: 10px; margin: 12px 0; }
+    code { background: #f6f8fa; padding: 2px 6px; border-radius: 6px; }
+    label { display: block; margin-top: 6px; }
+    .inline { display: flex; gap: 10px; align-items: center; margin: 6px 0 10px; }
+    .inline input { width: auto; margin: 0; }
+    .tiny { font-size: 12px; color: #777; }
+  </style>
+</head>
+<body>
+  <h1>Mass Email Batch Link Builder</h1>
+
+  <div class="warn">
+    This generates <code>mailto:</code> compose links (it does not send emails automatically).<br/>
+    To fit big batches (50–100), keep the body out of the link and paste it manually.
+  </div>
+
+  <div class="row">
+    <div>
+      <label><b>Recipients</b> (paste any format: commas, spaces, new lines)</label>
+      <textarea id="recipients" placeholder="name@example.com, name2@example.com&#10;name3@example.com"></textarea>
+
+      <div class="inline">
+        <input id="useBcc" type="checkbox" checked />
+        <label for="useBcc"><b>Use BCC</b> (recommended)</label>
+      </div>
+
+      <div class="inline">
+        <input id="dedupe" type="checkbox" checked />
+        <label for="dedupe"><b>De-duplicate</b> recipients</label>
+      </div>
+
+      <label><b>Minimum recipients per batch</b> (your requirement: 25)</label>
+      <input id="minBatch" type="number" min="1" max="200" value="25" />
+
+      <label><b>Target batch size</b> (try 100; auto-fit will reduce if needed)</label>
+      <input id="targetBatch" type="number" min="1" max="200" value="100" />
+
+      <label><b>Safe URL character limit</b> (leave this alone)</label>
+      <input id="urlLimit" type="number" min="800" max="4000" value="1800" />
+      <div class="tiny">1800 is conservative for iOS + common mail apps. Higher can work, but failures increase.</div>
+
+      <div class="inline">
+        <input id="includeBodyInLink" type="checkbox" />
+        <label for="includeBodyInLink"><b>Include email body in the link</b> (not recommended for big batches)</label>
+      </div>
+
+      <button id="build">Build Links</button>
+      <div class="muted" id="stats"></div>
+      <div id="statusBox"></div>
+    </div>
+
+    <div>
+      <label><b>Subject</b></label>
+      <input id="subject" value="Urgent – Signature Requested by 13:00 Friday: Invite Reza Pahlavi to EP Plenary" />
+
+      <label><b>Email body</b></label>
+      <textarea id="body">Dear Member of the European Parliament,
+
+In light of the ongoing mass executions and severe repression in Iran, I am writing to urgently request your support and signature on the formal request submitted to President Metsola to invite Mr. Reza Pahlavi to address the European Parliament in plenary session.
+
+Beyond executions, the Islamic Republic has deliberately shut down the internet to conceal its crimes and has been responsible for the killing of more than 20,000 innocent civilians in the past week. These actions represent an extreme level of state violence and impunity.
+
+This request constitutes a timely and necessary political signal of solidarity with the Iranian people and of the European Parliament’s commitment to human rights and democratic principles. Adding your signature would demonstrate that the Parliament is willing to listen to voices openly supported by Iranians who are risking their lives for freedom and dignity.
+
+Please note that the deadline to sign this request is Friday, 16 January, at 13:00.
+Given the urgency of the situation, your prompt action is essential.</textarea>
+
+      <button id="copyBody">Copy Body</button>
+      <div class="muted">Workflow: click batch link → compose opens → paste body → send → next batch.</div>
+    </div>
+  </div>
+
+  <h2>Generated Links</h2>
+  <div class="links" id="links"></div>
+
+  <script>
+    function extractEmails(text) {
+      // Pull emails out of anything (commas, spaces, newlines, accidental punctuation)
+      const matches = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
+      return matches ? matches.map(e => e.trim()) : [];
+    }
+
+    function dedupePreserveOrder(arr) {
+      const seen = new Set();
+      const out = [];
+      for (const x of arr) {
+        const key = x.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(x);
+        }
+      }
+      return out;
+    }
+
+    function encodeParam(value) {
+      return encodeURIComponent(value).replace(/%20/g, "+");
+    }
+
+    function buildMailto({ recipients, useBcc, subject, body, includeBodyInLink }) {
+      const params = [];
+      const joined = recipients.join(",");
+
+      if (useBcc) params.push("bcc=" + encodeParam(joined));
+      else params.push("to=" + encodeParam(joined));
+
+      if (subject) params.push("subject=" + encodeParam(subject));
+      if (includeBodyInLink && body) params.push("body=" + encodeParam(body));
+
+      return "mailto:?" + params.join("&");
+    }
+
+    function withinLimit(href, limit) {
+      return href.length <= limit;
+    }
+
+    async function copyToClipboard(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        alert("Copied.");
+      } catch {
+        alert("Copy failed (browser blocked). Select and copy manually.");
+      }
+    }
+
+    document.getElementById("copyBody").addEventListener("click", async () => {
+      await copyToClipboard(document.getElementById("body").value || "");
+    });
+
+    document.getElementById("build").addEventListener("click", () => {
+      const raw = document.getElementById("recipients").value || "";
+      let emails = extractEmails(raw);
+
+      const doDedupe = document.getElementById("dedupe").checked;
+      if (doDedupe) emails = dedupePreserveOrder(emails);
+
+      const useBcc = document.getElementById("useBcc").checked;
+      const minBatch = Math.max(1, parseInt(document.getElementById("minBatch").value || "25", 10));
+      const targetBatch = Math.max(1, parseInt(document.getElementById("targetBatch").value || "100", 10));
+      const urlLimit = Math.max(800, parseInt(document.getElementById("urlLimit").value || "1800", 10));
+
+      const subject = document.getElementById("subject").value || "";
+      const body = document.getElementById("body").value || "";
+      const includeBodyInLink = document.getElementById("includeBodyInLink").checked;
+
+      const linksDiv = document.getElementById("links");
+      const stats = document.getElementById("stats");
+      const statusBox = document.getElementById("statusBox");
+      linksDiv.innerHTML = "";
+      statusBox.innerHTML = "";
+
+      if (emails.length === 0) {
+        statusBox.innerHTML = `<div class="warn">No emails detected. Paste the list again.</div>`;
+        stats.textContent = "";
+        return;
+      }
+
+      // Auto-fit batching:
+      // We try to pack up to targetBatch, but we reduce the batch size if the mailto URL exceeds urlLimit.
+      const batches = [];
+      let i = 0;
+
+      while (i < emails.length) {
+        let size = Math.min(targetBatch, emails.length - i);
+
+        // Try size, then shrink until it fits or hits 1
+        while (size > 1) {
+          const test = buildMailto({
+            recipients: emails.slice(i, i + size),
+            useBcc, subject, body, includeBodyInLink
+          });
+          if (withinLimit(test, urlLimit)) break;
+          size -= 1;
+        }
+
+        // Enforce minimum batch size requirement where possible
+        if (size < minBatch) {
+          // If we're including the body in the link, that's usually the culprit.
+          const hint = includeBodyInLink
+            ? "Your body-in-link setting is making URLs too long. Turn OFF 'Include email body in the link' to fit larger batches."
+            : "Your URL limit is too strict for these recipients. Increase the URL limit slightly, or accept smaller batches.";
+
+          statusBox.innerHTML = `<div class="warn">
+            Could not fit the required minimum of ${minBatch} recipients per batch under the current URL limit (${urlLimit} chars).<br/>
+            <b>Fix:</b> ${hint}
+          </div>`;
+          // Still proceed with the largest possible size so you can keep moving.
+        }
+
+        batches.push(emails.slice(i, i + size));
+        i += size;
+      }
+
+      // Render links
+      batches.forEach((batch, idx) => {
+        const href = buildMailto({ recipients: batch, useBcc, subject, body, includeBodyInLink });
+
+        const a = document.createElement("a");
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = `Open Batch ${idx + 1} (${batch.length} recipients)`;
+        linksDiv.appendChild(a);
+
+        const small = document.createElement("div");
+        small.className = "muted";
+        small.textContent = batch.join(", ");
+        linksDiv.appendChild(small);
+      });
+
+      // Summary
+      const avg = Math.round((emails.length / batches.length) * 10) / 10;
+      stats.textContent = `Detected ${emails.length} unique recipients → ${batches.length} batches (avg ${avg} per batch).`;
+
+      // Success / guidance
+      if (!includeBodyInLink) {
+        statusBox.innerHTML = `<div class="ok">
+          Best-practice mode enabled: links include recipients + subject only.<br/>
+          Click <b>Copy Body</b> once, then paste into each compose window.
+        </div>`;
+      } else {
+        statusBox.innerHTML = `<div class="warn">
+          Body-in-link enabled: expect smaller batches and more link failures on some devices.<br/>
+          If links misbehave, turn this OFF and use Copy/Paste for the body.
+        </div>`;
+      }
+    });
+  </script>
+</body>
+</html>
